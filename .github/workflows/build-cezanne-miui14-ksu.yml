@@ -1,6 +1,12 @@
 name: Build Redmi K30 Ultra (cezanne) MIUI 14 KernelSU Kernel
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-cezanne-miui14-ksu.yml"
+      - "stock_config"
   workflow_dispatch:
     inputs:
       ksu_fork:
@@ -17,6 +23,13 @@ on:
         required: true
         default: "-perf-00252-g2f26b5917fd6"
         type: string
+
+permissions:
+  contents: write
+
+env:
+  KSU_FORK: ${{ inputs.ksu_fork || 'rsuntk' }}
+  LOCALVERSION: ${{ inputs.localversion || '-perf-00252-g2f26b5917fd6' }}
 
 jobs:
   build:
@@ -58,11 +71,10 @@ jobs:
       - name: Integrate KernelSU
         working-directory: kernel
         run: |
-          FORK="${{ inputs.ksu_fork }}"
-          echo "Integrating KernelSU fork: $FORK"
-          if [ "$FORK" = "sukisu-ultra" ]; then
+          echo "Integrating KernelSU fork: ${KSU_FORK}"
+          if [ "${KSU_FORK}" = "sukisu-ultra" ]; then
             curl -LSs https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh | bash -s main
-          elif [ "$FORK" = "kernelsu-next" ]; then
+          elif [ "${KSU_FORK}" = "kernelsu-next" ]; then
             curl -LSs https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh | bash -s next
           else
             curl -LSs https://raw.githubusercontent.com/rsuntk/KernelSU/master/kernel/setup.sh | bash -s master
@@ -87,11 +99,11 @@ jobs:
           cp "${GITHUB_WORKSPACE}/stock_config" "$DEFCONFIG_FILE"
 
           # Lock exact vermagic to match MIUI 14.0.5.0 /vendor/lib/modules/*.ko
-          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="${{ inputs.localversion }}"/' "$DEFCONFIG_FILE"
+          sed -i "s/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION=\"${LOCALVERSION}\"/" "$DEFCONFIG_FILE"
           sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' "$DEFCONFIG_FILE"
 
           # Enable KernelSU while preserving stock ThinLTO & CFI
-          if [ "${{ inputs.ksu_fork }}" = "rsuntk" ]; then
+          if [ "${KSU_FORK}" = "rsuntk" ]; then
             cat >> "$DEFCONFIG_FILE" << 'EOF'
           CONFIG_KSU=y
           CONFIG_KSU_TAMPER_SYSCALL_TABLE=y
@@ -119,8 +131,10 @@ jobs:
           fi
 
       - name: Compile kernel (Image.gz)
+        id: compile
         working-directory: kernel
         run: |
+          set +e
           export PATH="${GITHUB_WORKSPACE}/toolchain/clang/bin:${GITHUB_WORKSPACE}/toolchain/gcc64/bin:${GITHUB_WORKSPACE}/toolchain/gcc32/bin:${PATH}"
           export ARCH=arm64
           export SUBARCH=arm64
@@ -139,31 +153,58 @@ jobs:
             HOSTLDFLAGS=-fuse-ld=bfd
           )
 
-          make -j"$(nproc)" "${MAKE_ARGS[@]}" "${DEFCONFIG_NAME}"
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" "${DEFCONFIG_NAME}" 2>&1 | tee "${GITHUB_WORKSPACE}/build.log"
+          RC=${PIPESTATUS[0]}
+          if [ "$RC" -ne 0 ]; then
+            echo "build_rc=$RC" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # Generate SELinux headers required by KernelSU on 4.14
           make -j"$(nproc)" "${MAKE_ARGS[@]}" \
-            security/selinux/flask.h security/selinux/av_permissions.h || true
+            security/selinux/flask.h security/selinux/av_permissions.h 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log" || true
           mkdir -p security/selinux/include
           cp out/security/selinux/flask.h security/selinux/include/flask.h || true
           cp out/security/selinux/av_permissions.h security/selinux/include/av_permissions.h || true
 
-          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image.gz
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image.gz 2>&1 | tee -a "${GITHUB_WORKSPACE}/build.log"
+          RC=${PIPESTATUS[0]}
+          echo "build_rc=$RC" >> "$GITHUB_OUTPUT"
 
-      - name: Verify build outputs
+      - name: Publish error log to Release on failure
+        if: steps.compile.outputs.build_rc != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "=== MATCHED ERRORS ==="
+            grep -n -C 3 -E "error:|undefined reference|ld\.lld:|fatal error:" "${GITHUB_WORKSPACE}/build.log" | tail -n 200 || true
+            echo ""
+            echo "=== TAIL 120 LINES ==="
+            tail -n 120 "${GITHUB_WORKSPACE}/build.log" || true
+          } > "${GITHUB_WORKSPACE}/error.log"
+          gh release delete latest-build-log --yes || true
+          git push origin :refs/tags/latest-build-log || true
+          gh release create latest-build-log "${GITHUB_WORKSPACE}/error.log" \
+            --title "Latest Build Error Log (Run #${GITHUB_RUN_NUMBER})" \
+            --notes "Automated error log for debugging"
+          exit 1
+
+      - name: Verify and publish Image.gz to Release
+        if: steps.compile.outputs.build_rc == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         working-directory: kernel
         run: |
           ls -lh out/arch/arm64/boot/Image.gz
-          grep -E 'CONFIG_LOCALVERSION=|CONFIG_KSU=|CONFIG_KPROBES=|CONFIG_LTO_CLANG=|CONFIG_CFI_CLANG=|CONFIG_MODVERSIONS=' out/.config || true
+          grep -E 'CONFIG_LOCALVERSION=|CONFIG_KSU=|CONFIG_KSU_TAMPER|CONFIG_LTO_CLANG=|CONFIG_CFI_CLANG=|CONFIG_MODVERSIONS=' out/.config || true
           mkdir -p "${GITHUB_WORKSPACE}/release_out"
           cp out/arch/arm64/boot/Image.gz "${GITHUB_WORKSPACE}/release_out/Image.gz"
           cp out/.config "${GITHUB_WORKSPACE}/release_out/final.config"
-
-      - name: Upload Image.gz artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: cezanne-miui14-${{ inputs.ksu_fork }}-kernel
-          path: |
-            release_out/Image.gz
-            release_out/final.config
-          retention-days: 30
+          gh release delete latest-build --yes || true
+          git push origin :refs/tags/latest-build || true
+          gh release create latest-build \
+            "${GITHUB_WORKSPACE}/release_out/Image.gz" \
+            "${GITHUB_WORKSPACE}/release_out/final.config" \
+            --title "cezanne MIUI 14 KernelSU (${KSU_FORK}) Build #${GITHUB_RUN_NUMBER}" \
+            --notes "Built for MIUI 14.0.5.0 (4.14.186${LOCALVERSION})"
