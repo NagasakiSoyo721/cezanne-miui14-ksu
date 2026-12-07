@@ -4,14 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       ksu_fork:
-        description: "KernelSU variant to integrate"
+        description: "KernelSU variant to integrate (rsuntk recommended for 4.14 + Clang CFI)"
         required: true
-        default: "sukisu-ultra"
+        default: "rsuntk"
         type: choice
         options:
-          - sukisu-ultra
-          - kernelsu-next
           - rsuntk
+          - kernelsu-next
+          - sukisu-ultra
       localversion:
         description: "Exact LOCALVERSION matching /vendor/lib/modules/*.ko vermagic"
         required: true
@@ -90,8 +90,18 @@ jobs:
           sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="${{ inputs.localversion }}"/' "$DEFCONFIG_FILE"
           sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' "$DEFCONFIG_FILE"
 
-          # Enable KernelSU + Kprobes + OverlayFS while preserving stock ThinLTO & CFI
-          cat >> "$DEFCONFIG_FILE" << 'EOF'
+          # Enable KernelSU while preserving stock ThinLTO & CFI
+          if [ "${{ inputs.ksu_fork }}" = "rsuntk" ]; then
+            cat >> "$DEFCONFIG_FILE" << 'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_TAMPER_SYSCALL_TABLE=y
+          CONFIG_KSU_LSM_SECURITY_HOOKS=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_CC_WERROR=n
+          CONFIG_SECURITY_SELINUX_SIDTAB_HASH_BITS=9
+          EOF
+          else
+            cat >> "$DEFCONFIG_FILE" << 'EOF'
           CONFIG_KSU=y
           # CONFIG_KSU_DISABLE_MANAGER is not set
           CONFIG_KPROBES=y
@@ -100,6 +110,7 @@ jobs:
           CONFIG_CC_WERROR=n
           CONFIG_SECURITY_SELINUX_SIDTAB_HASH_BITS=9
           EOF
+          fi
 
           if [[ "$DTCONF_DIR" == *"vendor"* ]]; then
             echo "DEFCONFIG_NAME=vendor/cezanne_miui14_ksu_defconfig" >> "$GITHUB_ENV"
