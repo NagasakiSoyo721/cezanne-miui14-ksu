@@ -1,0 +1,158 @@
+name: Build Redmi K30 Ultra (cezanne) MIUI 14 KernelSU Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_fork:
+        description: "KernelSU variant to integrate"
+        required: true
+        default: "sukisu-ultra"
+        type: choice
+        options:
+          - sukisu-ultra
+          - kernelsu-next
+          - rsuntk
+      localversion:
+        description: "Exact LOCALVERSION matching /vendor/lib/modules/*.ko vermagic"
+        required: true
+        default: "-perf-00252-g2f26b5917fd6"
+        type: string
+
+jobs:
+  build:
+    name: Build 4.14.186 KernelSU for MIUI 14
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache cpio curl flex git \
+            libelf-dev libncurses-dev libssl-dev lld llvm \
+            python2 python3 rsync tar xz-utils zip zstd
+
+      - name: Clone Xiaomi cezanne-r-oss (4.14.186) kernel source
+        run: |
+          git clone --depth=1 -b cezanne-r-oss \
+            https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
+
+      - name: Download Google Clang 11 (r383902b) and GCC 4.9 toolchains
+        run: |
+          mkdir -p toolchain/clang
+          curl -fLSs \
+            https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902b.tar.gz \
+            | tar -xz -C toolchain/clang
+
+          git clone --depth=1 -b android12L-release \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9 \
+            toolchain/gcc64
+
+          git clone --depth=1 -b android12L-release \
+            https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9 \
+            toolchain/gcc32
+
+      - name: Integrate KernelSU
+        working-directory: kernel
+        run: |
+          FORK="${{ inputs.ksu_fork }}"
+          echo "Integrating KernelSU fork: $FORK"
+          if [ "$FORK" = "sukisu-ultra" ]; then
+            curl -LSs https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh | bash -s main
+          elif [ "$FORK" = "kernelsu-next" ]; then
+            curl -LSs https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh | bash -s next
+          else
+            curl -LSs https://raw.githubusercontent.com/rsuntk/KernelSU/master/kernel/setup.sh | bash -s master
+          fi
+
+      - name: Apply cezanne 4.14.186 MIUI 14 compatibility patches
+        working-directory: kernel
+        run: |
+          # 1. Fix Clang 11 inline linkage warning/error on MTK printk header
+          sed -i 's/^static inline bool mt_get_uartlog_status/inline bool mt_get_uartlog_status/' \
+            drivers/misc/mediatek/include/mt-plat/mtk_printk_ctrl.h || true
+
+          # 2. Allow stock MIUI 14 /vendor/lib/modules/*.ko to load even when MODVERSIONS CRCs differ
+          perl -0pi -e 's/\tpr_warn\("%s: disagrees about version of symbol %s\\n",\n\t       info->name, symname\);\n\treturn 0;/\tpr_warn("%s: ignoring version mismatch for symbol %s\\n",\n\t       info->name, symname);\n\treturn 1;/g' kernel/module.c
+          grep -q 'ignoring version mismatch for symbol' kernel/module.c
+
+      - name: Prepare defconfig from device stock_config
+        working-directory: kernel
+        run: |
+          DTCONF_DIR=$(dirname "$(find arch/arm64/configs -name 'cezanne*' | head -1)")
+          DEFCONFIG_FILE="${DTCONF_DIR}/cezanne_miui14_ksu_defconfig"
+          cp "${GITHUB_WORKSPACE}/stock_config" "$DEFCONFIG_FILE"
+
+          # Lock exact vermagic to match MIUI 14.0.5.0 /vendor/lib/modules/*.ko
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="${{ inputs.localversion }}"/' "$DEFCONFIG_FILE"
+          sed -i 's/^CONFIG_LOCALVERSION_AUTO=y/# CONFIG_LOCALVERSION_AUTO is not set/' "$DEFCONFIG_FILE"
+
+          # Enable KernelSU + Kprobes + OverlayFS while preserving stock ThinLTO & CFI
+          cat >> "$DEFCONFIG_FILE" << 'EOF'
+          CONFIG_KSU=y
+          # CONFIG_KSU_DISABLE_MANAGER is not set
+          CONFIG_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_CC_WERROR=n
+          CONFIG_SECURITY_SELINUX_SIDTAB_HASH_BITS=9
+          EOF
+
+          if [[ "$DTCONF_DIR" == *"vendor"* ]]; then
+            echo "DEFCONFIG_NAME=vendor/cezanne_miui14_ksu_defconfig" >> "$GITHUB_ENV"
+          else
+            echo "DEFCONFIG_NAME=cezanne_miui14_ksu_defconfig" >> "$GITHUB_ENV"
+          fi
+
+      - name: Compile kernel (Image.gz)
+        working-directory: kernel
+        run: |
+          export PATH="${GITHUB_WORKSPACE}/toolchain/clang/bin:${GITHUB_WORKSPACE}/toolchain/gcc64/bin:${GITHUB_WORKSPACE}/toolchain/gcc32/bin:${PATH}"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export KBUILD_BUILD_USER=cezanne
+          export KBUILD_BUILD_HOST=miui14-ksu
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            CC=clang
+            LD=ld.lld
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-android-
+            CROSS_COMPILE_ARM32=arm-linux-androideabi-
+            HOSTCC=gcc
+            HOSTLDFLAGS=-fuse-ld=bfd
+          )
+
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" "${DEFCONFIG_NAME}"
+
+          # Generate SELinux headers required by KernelSU on 4.14
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" \
+            security/selinux/flask.h security/selinux/av_permissions.h || true
+          mkdir -p security/selinux/include
+          cp out/security/selinux/flask.h security/selinux/include/flask.h || true
+          cp out/security/selinux/av_permissions.h security/selinux/include/av_permissions.h || true
+
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image.gz
+
+      - name: Verify build outputs
+        working-directory: kernel
+        run: |
+          ls -lh out/arch/arm64/boot/Image.gz
+          grep -E 'CONFIG_LOCALVERSION=|CONFIG_KSU=|CONFIG_KPROBES=|CONFIG_LTO_CLANG=|CONFIG_CFI_CLANG=|CONFIG_MODVERSIONS=' out/.config || true
+          mkdir -p "${GITHUB_WORKSPACE}/release_out"
+          cp out/arch/arm64/boot/Image.gz "${GITHUB_WORKSPACE}/release_out/Image.gz"
+          cp out/.config "${GITHUB_WORKSPACE}/release_out/final.config"
+
+      - name: Upload Image.gz artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cezanne-miui14-${{ inputs.ksu_fork }}-kernel
+          path: |
+            release_out/Image.gz
+            release_out/final.config
+          retention-days: 30
